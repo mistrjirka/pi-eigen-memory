@@ -6,7 +6,8 @@ import path from 'node:path';
 import fs from 'node:fs';
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { DatabaseManager } from '../store/db.js';
-import { indexAllSessions, getSessionStats, retentionCutoffMs } from '../store/session-indexer.js';
+import { getSessionStats, retentionCutoffMs } from '../store/session-indexer.js';
+import { indexAllSessionsStreamed } from '../store/session-stream-index.js';
 import { getSessionFiles, isSessionFile } from '../store/session-parser.js';
 import type { MemoryConfig } from '../types.js';
 import { AGENT_ROOT } from '../paths.js';
@@ -31,7 +32,7 @@ function countSessionFilesWithSkips(sessionsDir: string, excludeDirs: string[] =
 
 export function registerIndexSessionsCommand(pi: ExtensionAPI, config: MemoryConfig): void {
   pi.registerCommand("memory-index-sessions", {
-    description: "Import past Pi sessions into the search database",
+    description: "Import past Pi sessions with bounded streaming; repeat to resume pending large files",
     handler: async (_args, ctx: ExtensionCommandContext) => {
       // Show initial progress
       ctx.ui.notify('🔍 Scanning session directories...', 'info');
@@ -47,16 +48,22 @@ export function registerIndexSessionsCommand(pi: ExtensionAPI, config: MemoryCon
 
         ctx.ui.notify(`📁 Found ${totalFiles} session files across ${projectDirs.length} projects${nonSessionFiles > 0 ? ` (${nonSessionFiles} non-session files will be skipped)` : ''}\n⏳ Indexing...`, 'info');
 
-        const memoryDir = path.join(AGENT_ROOT, 'pi-hermes-memory');
+        const memoryDir = config.memoryDir ?? path.join(AGENT_ROOT, 'pi-hermes-memory');
         const dbManager = new DatabaseManager(memoryDir);
 
         try {
           // Retention is honored here too: a manual reindex must not re-add the
           // expired sessions the auto pruning just deleted.
-          const result = indexAllSessions(dbManager, SESSIONS_DIR, undefined, retentionCutoffMs(config.sessionRetentionDays), config.sessionIndexExclude);
+          const result = await indexAllSessionsStreamed(dbManager, SESSIONS_DIR, {
+            retentionCutoffMs: retentionCutoffMs(config.sessionRetentionDays),
+            excludeDirs: config.sessionIndexExclude,
+            onProgress: (file, pass) => {
+              if (pass.totalBytes > 2 * 1024 * 1024) ctx.ui.notify(`${path.basename(file)}: ${Math.round(pass.indexedBytes / 1024 / 1024)} / ${Math.round(pass.totalBytes / 1024 / 1024)} MiB indexed.`, 'info');
+            },
+          });
           const stats = getSessionStats(dbManager);
 
-          let output = `\n✅ Session indexing complete!\n\n`;
+          let output = result.reachedLimit ? `\nSession indexing paused at the bounded pass limit. Existing indexed chats remain searchable.\n\n` : `\n✅ Session indexing complete!\n\n`;
           output += `📊 Results:\n`;
           output += `├─ Sessions processed: ${result.sessionsProcessed}\n`;
           output += `├─ Sessions indexed: ${result.sessionsIndexed}\n`;
@@ -68,6 +75,8 @@ export function registerIndexSessionsCommand(pi: ExtensionAPI, config: MemoryCon
             output += `├─ Sessions skipped (outside retention): ${result.expiredSkipped}\n`;
           }
           output += `└─ Messages indexed: ${result.messagesIndexed}\n`;
+          if (result.sessionsDeferred) output += `\nPending source files: ${result.sessionsDeferred}. Repeat /memory-index-sessions to continue from saved byte offsets.\n`;
+          if (result.oversizedRecords) output += `\nWarning: ${result.oversizedRecords} oversized or invalid text records need separate review. Their original files are unchanged.\n`;
 
           if (stats.projects.length > 0) {
             output += `\n📁 Projects indexed:\n`;
@@ -94,7 +103,7 @@ export function registerIndexSessionsCommand(pi: ExtensionAPI, config: MemoryCon
 
           output += `\n💡 Use the session_search tool to search across indexed sessions.`;
 
-          ctx.ui.notify(output, 'info');
+          ctx.ui.notify(output, result.reachedLimit || result.oversizedRecords || result.errors.length ? 'warning' : 'info');
         } finally {
           dbManager.close();
         }

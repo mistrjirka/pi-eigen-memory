@@ -1,4 +1,5 @@
 import { DatabaseManager } from './db.js';
+import { ensureHistoryMetadata, historyMessageJoins, type HistoryAuthor, type HistorySource } from './history-provenance.js';
 import {
   buildFallbackFts5Query,
   buildNaturalLanguageFallbackQuery,
@@ -14,6 +15,11 @@ import {
  */
 export interface SessionSearchResult {
   sessionId: string;
+  messageId: string;
+  author: HistoryAuthor;
+  sourceType: HistorySource;
+  sourcePath: string | null;
+  sourceLine: number | null;
   project: string;
   role: string;
   content: string;
@@ -33,6 +39,9 @@ export interface SessionSearchOptions {
   role?: string;
   /** Only return messages after this date (ISO string) */
   since?: string;
+  until?: string;
+  sessionId?: string;
+  includeWorkers?: boolean;
 }
 
 type SearchMatch =
@@ -45,6 +54,11 @@ function escapeLikePattern(text: string): string {
 
 function mapRows(rows: Array<{
   session_id: string;
+  message_id: string;
+  author: HistoryAuthor;
+  source_type: HistorySource;
+  source_path: string | null;
+  source_line: number | null;
   project: string;
   role: string;
   content: string;
@@ -53,6 +67,11 @@ function mapRows(rows: Array<{
 }>): SessionSearchResult[] {
   return rows.map(row => ({
     sessionId: row.session_id,
+    messageId: row.message_id,
+    author: row.author,
+    sourceType: row.source_type,
+    sourcePath: row.source_path,
+    sourceLine: row.source_line,
     project: row.project,
     role: row.role,
     content: row.content,
@@ -78,8 +97,9 @@ export function searchSessions(
     return [];
   }
 
+  ensureHistoryMetadata(dbManager);
   const db = dbManager.getDb();
-  const { limit = 10, project, role, since } = options;
+  const { limit = 10, project, role, since, until, sessionId, includeWorkers } = options;
 
   let ftsParseError = false;
 
@@ -89,7 +109,7 @@ export function searchSessions(
 
     if (match.type === 'fts') {
       // FTS5 match condition — use subquery for reliable rowid matching
-      conditions.push('m.rowid IN (SELECT rowid FROM message_fts WHERE message_fts MATCH ?)');
+      conditions.push('message_fts MATCH ?');
       params.push(match.query);
     } else {
       if (match.terms.length === 0) {
@@ -104,8 +124,8 @@ export function searchSessions(
 
     // Project filter
     if (project) {
-      conditions.push('s.project = ?');
-      params.push(project);
+      conditions.push('(s.project = ? OR EXISTS(SELECT 1 FROM history_project_aliases a WHERE a.session_id=s.id AND a.alias=?))');
+      params.push(project,project);
     }
 
     // Role filter
@@ -116,30 +136,44 @@ export function searchSessions(
 
     // Date filter
     if (since) {
-      conditions.push('m.timestamp >= ?');
+      conditions.push('julianday(m.timestamp) >= julianday(?)');
       params.push(since);
+    }
+
+    if (until) { conditions.push('julianday(m.timestamp) <= julianday(?)'); params.push(/^\d{4}-\d{2}-\d{2}$/.test(until)?until+'T23:59:59.999Z':until); }
+    if (sessionId) { conditions.push('s.id = ?'); params.push(sessionId); }
+    if (!includeWorkers) {
+      conditions.push("COALESCE(h.source_type,'unknown')!='worker'");
+      conditions.push("(m.role!='user' OR COALESCE(e.author,'unknown') NOT IN ('agent','system'))");
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
     const sql = `
       SELECT
-        m.session_id,
-        s.project,
+        s.id AS session_id,m.id AS message_id,
+        COALESCE(h.canonical_project,s.project) AS project,
+        CASE WHEN e.author IS NOT NULL AND e.author!='unknown' THEN e.author WHEN m.role='assistant' THEN 'assistant' WHEN m.role='system' THEN 'system' WHEN h.source_type='worker' THEN 'agent' ELSE 'unknown' END AS author,
+        COALESCE(h.source_type,'unknown') AS source_type,h.source_path,e.source_line,
         m.role,
         m.content,
         m.timestamp,
         m.content as snippet
-      FROM messages m
-      JOIN sessions s ON s.id = m.session_id
+      ${historyMessageJoins(!!sessionId)}
+      ${match.type === 'fts' ? 'JOIN message_fts ON message_fts.rowid=m.rowid' : ''}
       ${whereClause}
-      ORDER BY m.timestamp DESC
+      ORDER BY ${match.type === 'fts' ? 'bm25(message_fts), ' : ''}julianday(m.timestamp) DESC,m.rowid DESC
       LIMIT ?
     `;
 
     try {
       const rows = db.prepare(sql).all(...params, limit) as Array<{
         session_id: string;
+        message_id: string;
+        author: HistoryAuthor;
+        source_type: HistorySource;
+        source_path: string | null;
+        source_line: number | null;
         project: string;
         role: string;
         content: string;

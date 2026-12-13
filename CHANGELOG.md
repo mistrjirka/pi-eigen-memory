@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `session_history` lists past user messages without keywords, searches original passages, and reads exact indexed text with source IDs, nearby context, and pagination.
+- Additive history metadata supports old indexes, known worker filtering, project/worktree aliases, source ancestry, honest unknown authorship, and visible index coverage. See [history recall and compatibility](docs/history-recall.md).
+- Bounded, resumable streaming imports support large old session files without loading their complete traces into memory.
+
+### Fixed
+- Rank useful history matches before recency and center snippets on the match while preserving existing `session_search` call shapes.
+- Apply explicit, scoped note replacement rules to manual search and automatic recall, including replacements outside a query's candidate sample.
+- Allow intentional whole-entry note updates atomically while retaining partial-selector protection for unrelated facts.
+- Retain source-linked user decisions and their context through tool-heavy turns, recognize Czech decision wording, and repair known obsolete stock text in legacy custom memory guidance.
+
+### Validation
+- 1,302 tests passed with one existing platform-specific skip. Type checking passed against the installed and minimum supported Pi SDKs. The packaged production-install check passed.
+- Synthetic old-schema fixtures cover unchanged records, fork copies, exact Unicode pagination, bounded large-file imports, and metadata backfill. Historical examples were evaluated separately outside the repository.
+
 ## [0.12.1] - 2026-12-13
 
 ### Changed

@@ -6,7 +6,7 @@ import type { MemoryConfig } from '../types.js';
 import type { EnsureMemoryReady } from '../memory-initialization.js';
 import { resolveProjectName, type ProjectNameRef } from '../project-context.js';
 import { eigenSignalForTool, safeEigenExcerpt } from './eigen-learning.js';
-import { isDelegatedAgent, isMemoryMaintenance, memoryFingerprint } from '../memory-evidence.js';
+import { isDelegatedAgent, isMemoryMaintenance, memoryFingerprint, currentMemoryBranch } from '../memory-evidence.js';
 import { eigenQueryTerms, rankEigenHints, taskTerms, type EigenHint, type RankedHint } from '../recall-query.js';
 export { eigenQueryTerms, pickEigenHints, type EigenHint } from '../recall-query.js';
 
@@ -88,8 +88,8 @@ export function setupEigenRecall(pi:Pick<ExtensionAPI,'on'>&Partial<Pick<Extensi
       diagnostic.scope=project;
       if(!project){diagnostic.status='no-project';return '';}
       const searchStart=now();
-      const candidates=searchEigenMemoriesBounded(dbManager,terms.slice(0,12).join(' '),{project,maxCandidates:256,recentProjectCandidates:96});
       let sessionId:string|undefined;try{sessionId=ctx.sessionManager.getSessionId();}catch{}
+      const candidates=searchEigenMemoriesBounded(dbManager,terms.slice(0,12).join(' '),{project,maxCandidates:256,recentProjectCandidates:96,sessionId,branch:ctx.cwd?currentMemoryBranch(ctx.cwd):undefined});
       const ranked=rankEigenHints(candidates,query,{cwd:ctx.cwd,sessionId});
       const context=branchText(ctx);
       const current=new Set(context?.match(/\[memory:([a-f0-9]{24})\]/g)?.map(x=>x.slice(8,-1))??[]);

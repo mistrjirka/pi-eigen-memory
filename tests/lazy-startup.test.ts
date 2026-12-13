@@ -143,6 +143,22 @@ describe("lazy startup lifecycle", () => {
     assert.match(await fs.readFile(path.join(projectDir, "MEMORY.md"), "utf8"), /durable project fact/);
   });
 
+  it("keeps old indexed chats usable through first-use initialization beside a 3.7 GB source", async () => {
+    const source=await writeSession();await fs.truncate(source,3_700_000_000);
+    const seed=new DatabaseManager(globalDir);const db=seed.getDb();
+    db.prepare('INSERT INTO sessions(id,project,cwd,started_at,message_count) VALUES(?,?,?,?,?)').run('history','workspace',cwd,'2026-12-01T10:00:00Z',1);
+    db.prepare('INSERT INTO messages(id,session_id,role,content,timestamp) VALUES(?,?,?,?,?)').run('m1','history','user','historical deployment decision','2026-12-01T10:01:00Z');
+    const stat=await fs.stat(source);
+    db.prepare('INSERT INTO session_files(path,session_id,size,mtime_ms,indexed_at) VALUES(?,?,?,?,?)').run(source,'history',100,1,'2026-12-01T10:02:00Z');
+    seed.close();register();await emit('session_start');
+    const response=await tools.session_history.execute('history',{action:'search',query:'historical deployment'},undefined,undefined,ctx);
+    assert.equal(response.isError,undefined);
+    const page=JSON.parse(response.content[0].text);
+    assert.equal(page.messages[0].entry_id,'m1');assert.equal(page.coverage.pending_files,1);
+    assert.ok(notifications.some(text=>text.includes('source files pending')));
+    assert.equal((await fs.stat(source)).size,stat.size);
+  });
+
   it("initializes from a command without a prior model turn", async () => {
     register();
     await emit("session_start");

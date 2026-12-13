@@ -405,13 +405,36 @@ Search behavior notes:
 - Advanced FTS queries with operators like `OR` still work when you need them.
 - FTS5 uses the trigram tokenizer so pure CJK substrings are searchable; one- and two-character `memory_search` queries do not match the trigram index.
 
-Session history is indexed automatically during the active session and on session shutdown. Startup also runs a bounded incremental backfill for missed sessions: it compares stored file metadata and only parses files without matching metadata, capped per startup. To bulk-import existing sessions manually:
+Session history is indexed automatically during the active session and on session shutdown. Startup compares stored file metadata and backfills changed sources with a 2 MiB per-file and 8 MiB total parse limit. Large pending sources do not block access to previously indexed messages. Unchanged legacy files can still need a bounded pass to add source and fork metadata. To import pending or older sources manually:
 
 ```
 /memory-index-sessions
 ```
 
+The command streams 64 KiB chunks, reads at most 64 MiB from one source and 256 MiB per pass, and saves its byte position. Repeat it to resume large imports. The tool reports pending files, remaining bytes, and skipped text records. Records larger than 2 MiB are skipped with an explicit coverage warning. Transcript bytes are never rewritten. Active sessions are indexed from their loaded session manager, including at shutdown.
+
 For users who prefer source anchors over snippets, `sessionSearch.variant` can be set to `anchors`. In that opt-in mode, the same `session_search` tool reads session JSONL files directly and accepts a Markdown request with fields such as `from`, `to`, `cwd`, and `limit`, plus `all`, `any`, and `exclude` lists. It returns plain text with `count`, an optional `message`, and compact `path:startLine-endLine` style anchors with short reasons instead of summaries or previews.
+
+### Browse and read original conversations
+
+`session_history` is available alongside both `session_search` variants. It reads the existing SQLite history index, including conversations saved before this version.
+
+```json
+{"action":"list","from":"2026-12-01","to":"2026-12-07","limit":20}
+{"action":"search","query":"Gaussian bins","project":"renderer"}
+{"action":"read","session_id":"<session ID>","entry_id":"<message ID>","before":2,"after":2}
+```
+
+- `list` needs no keywords and defaults to earlier user-role messages, newest first. Continue with `next_cursor` and unchanged filters.
+- `search` ranks subject matches ahead of freshness and centers excerpts around the matching text. Use `role:"all"` to include assistant replies.
+- `read` returns original indexed message text, stable IDs, source references, nearby conversation, and `next_offset` for longer messages. Read offsets and `content_chars` count Unicode code points, so paging preserves emoji and other non-ASCII text.
+- Known worker sessions and explicitly agent/system-authored user messages are excluded by default. Set `include_workers:true` to inspect them.
+- Old main-chat messages often have no reliable author metadata. They remain available with `author:"unknown"`. A user role alone does not prove a human wrote it. New interactive inputs record source metadata; RPC inputs remain unknown because RPC also carries automation.
+- Repository names and known worktree aliases refer to the same history. Source paths and original project rows remain intact.
+
+Upgrades add derived metadata tables without replacing old messages, memories, FTS indexes, or transcript files. Existing catalog paths classify known worker sessions immediately. Shared messages retain valid references in both source sessions. If a worker fork was indexed first, a known main-chat occurrence remains discoverable without moving the original indexed row. Reading an old message can backfill at most 1 MiB of source metadata per call, with persistent progress. It never loads an entire multi-gigabyte trace. When parent links are unavailable, context is explicitly labeled chronological. When a recorded branch forks, context stops at the ambiguous fork instead of selecting a sibling arbitrarily.
+
+The tool reports local index coverage. Unindexed files and chats on other machines are not silently included. Old messages already truncated to 100 KiB by earlier ingestion cannot recover their missing middle from SQLite alone; reads explicitly report `indexed_text_truncated` in that case. Date-only filters use UTC days. Include an ISO timezone offset when using local times.
 
 ### Extended Memory Store
 

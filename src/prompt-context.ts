@@ -22,6 +22,17 @@ function withoutSearchGuidance(prompt: string): string {
     .join("\n\n");
 }
 
+/** Upgrade only exact obsolete stock guidance embedded in older custom policies. */
+export function upgradeLegacyMemoryPolicy(prompt: string): string {
+  let result = prompt
+    .replace('- For user preferences, search target="user" with concrete terms from the request.', '- For user preferences, search target="user", project=null with concrete terms from the request.')
+    .replace('- For project conventions or repo decisions, search with the current project filter and concrete terms from the request; when the project name is unknown, search target="project" to match project-attributed memories regardless of name.', '- For project conventions or repo decisions, search with the current project filter and concrete terms from the request; to search other projects explicitly, use scope="all" with target="project".')
+    .replace('- For general durable learnings, search target="memory" with concrete terms from the request.', '- For global durable learnings, search target="memory", project=null with concrete terms from the request.')
+  ;
+  if (!result.includes('- session_history:')) result = result.replace(/^- session_search: search indexed past conversation messages\.$/m, '- session_search: search indexed past conversation messages.\n- session_history: list original user messages without keywords, search, or read a message and nearby turns by ID; excludes known worker sessions by default.');
+  return result;
+}
+
 export function resolveMemoryPolicyPrompt(config: MemoryPolicyConfig): string {
   const style = config.memoryPolicyStyle ?? "full";
   const builtIn = (prompt: string) => {
@@ -35,7 +46,7 @@ export function resolveMemoryPolicyPrompt(config: MemoryPolicyConfig): string {
       return builtIn(MEMORY_POLICY_PROMPT_COMPACT);
     case "custom":
       return config.memoryPolicyCustomText && config.memoryPolicyCustomText.trim().length > 0
-        ? config.memoryPolicyCustomText
+        ? upgradeLegacyMemoryPolicy(config.memoryPolicyCustomText)
         : builtIn(MEMORY_POLICY_PROMPT_COMPACT);
     case "none":
       return "";

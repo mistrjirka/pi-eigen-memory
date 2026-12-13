@@ -1,10 +1,14 @@
+import { historyTextLength } from './history-text.js';
 import fs from 'node:fs';
 import path from 'node:path';
+export const MAX_SYNC_SESSION_BYTES = 2 * 1024 * 1024;
+
+import { inferHistorySource, parseHistoryEntry, applyHistoryInputOrigin, type HistoryAuthor, type HistorySession } from './history-provenance.js';
 
 /**
  * Parsed session data from a JSONL file.
  */
-export interface ParsedSession {
+export interface ParsedSession extends HistorySession {
   id: string;
   project: string;
   cwd: string;
@@ -114,8 +118,9 @@ function readUtf8WithoutBom(filePath: string): string {
  * @returns Parsed session data, or null if the file is invalid
  */
 export function parseSessionFile(filePath: string): ParsedSession | null {
+  if (fs.statSync(filePath).size > MAX_SYNC_SESSION_BYTES) throw new Error("Session exceeds the 2 MiB synchronous parse limit. Use /memory-index-sessions for resumable streaming import.");
   const content = readUtf8WithoutBom(filePath);
-  const lines = content.split('\n').filter(line => line.trim());
+  const lines = content.split('\n');
 
   if (lines.length === 0) return null;
 
@@ -123,8 +128,13 @@ export function parseSessionFile(filePath: string): ParsedSession | null {
   let sessionCwd: string | null = null;
   let sessionTimestamp: string | null = null;
   const messages: ParsedMessage[] = [];
+  const historyEntries: NonNullable<HistorySession["historyEntries"]> = [];
+  let sourceType = inferHistorySource(filePath);
+  const pendingOrigins = new Map<string,HistoryAuthor[]>();
+  let parentSessionId: string | undefined;
+  let title: string | undefined;
 
-  for (const line of lines) {
+  for (const [lineIndex, line] of lines.entries()) {
     let entry: JsonlEntry;
     try {
       entry = JSON.parse(line);
@@ -132,11 +142,21 @@ export function parseSessionFile(filePath: string): ParsedSession | null {
       continue; // Skip malformed lines
     }
 
+    const historyEntry = parseHistoryEntry(entry, sourceType, lineIndex + 1);
+    applyHistoryInputOrigin(entry,historyEntry,pendingOrigins);
+    if (historyEntry) historyEntries.push(historyEntry);
+
     switch (entry.type) {
       case 'session':
         sessionId = entry.id ?? null;
         sessionCwd = entry.cwd ?? null;
         sessionTimestamp = entry.timestamp ?? null;
+        sourceType = inferHistorySource(filePath, entry);
+        parentSessionId = typeof entry.parentSessionId === "string" ? entry.parentSessionId : undefined;
+        break;
+
+      case 'session_info':
+        if (typeof entry.name === 'string') title = entry.name;
         break;
 
       case 'message': {
@@ -147,6 +167,7 @@ export function parseSessionFile(filePath: string): ParsedSession | null {
 
         const textContent = extractTextContent(entry.message.content);
         if (!textContent) break; // Skip empty messages
+        if (historyEntry) historyEntry.contentChars = historyTextLength(textContent);
 
         const toolCalls = role === 'assistant' ? extractToolCalls(entry.message.content) : undefined;
 
@@ -175,6 +196,11 @@ export function parseSessionFile(filePath: string): ParsedSession | null {
     project,
     cwd: sessionCwd,
     startedAt: sessionTimestamp,
+    sourcePath: filePath,
+    sourceType,
+    parentSessionId,
+    title,
+    historyEntries,
     endedAt: null, // We don't know when it ended from the JSONL
     messages,
   };

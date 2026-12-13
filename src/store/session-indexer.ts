@@ -1,7 +1,8 @@
 import fs from 'node:fs';
+import { saveHistoryMetadata, historySourceMetadataMatches, markHistorySourceIndexed, inferHistorySource, parseHistoryEntry, applyHistoryInputOrigin, type HistoryAuthor } from './history-provenance.js';
 import { DEFAULT_MAX_MESSAGE_CONTENT_LENGTH } from '../constants.js';
 import { DatabaseManager } from './db.js';
-import { parseSessionFile, getSessionFiles, isSessionFile, type ParsedSession } from './session-parser.js';
+import { parseSessionFile, getSessionFiles, isSessionFile, type ParsedSession, MAX_SYNC_SESSION_BYTES } from './session-parser.js';
 
 export const LAST_SESSION_BACKFILL_KEY = 'last_session_backfill';
 export const SESSION_BACKFILL_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -25,6 +26,9 @@ export interface BulkIndexResult {
   messagesIndexed: number;
   errors: string[];
   reachedLimit?: boolean;
+  sessionsDeferred?: number;
+  deferredBytes?: number;
+  oversizedRecords?: number;
   /** Session files skipped because their mtime is outside the retention window. */
   expiredSkipped?: number;
   /**
@@ -44,6 +48,8 @@ interface SessionFileMetadata {
 export interface IncrementalIndexOptions {
   projectDir?: string;
   maxFilesToIndex?: number;
+  maxBytesToParse?: number;
+  maxFileBytes?: number;
   /**
    * Optional retention cutoff (ms epoch). JSONL session files whose mtime is
    * strictly older than this cutoff are considered outside the retained window
@@ -141,6 +147,7 @@ function indexSessionOnce(dbManager: DatabaseManager, session: ParsedSession): I
     }
 
     updateSession.run(session.project, session.cwd, session.endedAt, session.id, session.id);
+    saveHistoryMetadata(dbManager, session);
   };
 
   if (db.transaction) {
@@ -219,7 +226,7 @@ function extractToolCalls(content: unknown): string[] | undefined {
   return toolNames.length > 0 ? toolNames : undefined;
 }
 
-function parseMessageEntry(entry: unknown): ParsedSession['messages'][number] | null {
+export function parseMessageEntry(entry: unknown): ParsedSession['messages'][number] | null {
   if (!entry || typeof entry !== 'object') return null;
   const e = entry as SessionMessageEntryLike;
   if (e.type !== 'message' || typeof e.id !== 'string' || typeof e.timestamp !== 'string' || !e.message) return null;
@@ -243,7 +250,16 @@ export function parseSessionManagerSnapshot(sessionManager: SessionManagerSnapsh
   const header = sessionManager.getHeader();
   if (!header?.id || !header.cwd || !header.timestamp) return null;
 
-  const messages = sessionManager.getEntries()
+  const entries = sessionManager.getEntries();
+  const sourcePath = sessionManager.getSessionFile?.();
+  const sourceType = inferHistorySource(sourcePath, header);
+  const pendingOrigins = new Map<string,HistoryAuthor[]>();
+  const historyEntries = entries.map(value => {
+    const entry = parseHistoryEntry(value,sourceType);
+    applyHistoryInputOrigin(value,entry,pendingOrigins);
+    return entry;
+  }).filter(entry => entry !== undefined);
+  const messages = entries
     .map(parseMessageEntry)
     .filter((msg): msg is ParsedSession['messages'][number] => msg !== null);
 
@@ -253,6 +269,9 @@ export function parseSessionManagerSnapshot(sessionManager: SessionManagerSnapsh
     cwd: header.cwd,
     startedAt: header.timestamp,
     endedAt: null,
+    sourcePath,
+    sourceType,
+    historyEntries,
     messages,
   };
 }
@@ -288,6 +307,7 @@ function indexLiveSessionOnce(dbManager: DatabaseManager, sessionManager: Sessio
   const snapshot = parseSessionManagerSnapshot({
     getHeader: () => header,
     getEntries: () => entries.slice(firstNew),
+    getSessionFile: () => sessionFile,
   });
 
   if (snapshot && (snapshot.messages.length > 0 || sameSession)) {
@@ -304,6 +324,8 @@ function indexLiveSessionOnce(dbManager: DatabaseManager, sessionManager: Sessio
   // Compatibility path for stale/empty manager snapshots and legacy callers.
   // A normal active session should never need to reread its own JSONL file.
   if (sessionFile && fs.existsSync(sessionFile)) {
+    const size = fs.statSync(sessionFile).size;
+    if (size > MAX_SYNC_SESSION_BYTES) { deferSessionFile(dbManager,sessionFile,size,"large source needs streaming"); return null; }
     const persisted = parseSessionFile(sessionFile);
     if (persisted) {
       const result = indexSession(dbManager, persisted);
@@ -373,7 +395,8 @@ function getStoredSessionFileMetadata(dbManager: DatabaseManager, filePath: stri
 
 function storedSessionFileMatches(dbManager: DatabaseManager, metadata: SessionFileMetadata): boolean {
   const row = getStoredSessionFileMetadata(dbManager, metadata.path);
-  return Boolean(row && row.size === metadata.size && row.mtime_ms === metadata.mtimeMs);
+  return Boolean(row && row.size === metadata.size && row.mtime_ms === metadata.mtimeMs &&
+    historySourceMetadataMatches(dbManager,metadata.path,metadata.size,metadata.mtimeMs));
 }
 
 export function upsertSessionFileMetadata(
@@ -393,6 +416,9 @@ export function upsertSessionFileMetadata(
       mtime_ms = excluded.mtime_ms,
       indexed_at = excluded.indexed_at
   `).run(metadata.path, sessionId, metadata.size, metadata.mtimeMs, indexedAt.toISOString());
+  const info = db.prepare('SELECT id,project,cwd FROM sessions WHERE id=?').get(sessionId) as {id:string;project:string;cwd:string}|undefined;
+  if (info) saveHistoryMetadata(dbManager,{...info,sourcePath:filePath});
+  markHistorySourceIndexed(dbManager,filePath,metadata.size,metadata.mtimeMs);
 }
 
 function emptyBulkIndexResult(): BulkIndexResult {
@@ -405,6 +431,11 @@ function emptyBulkIndexResult(): BulkIndexResult {
   };
 }
 
+export function deferSessionFile(dbManager: DatabaseManager, file: string, size: number, reason: string): void {
+  dbManager.getDb().prepare(`INSERT INTO history_index_pending(path,reason,total_bytes) VALUES(?,?,?)
+    ON CONFLICT(path) DO UPDATE SET reason=excluded.reason,total_bytes=excluded.total_bytes`).run(file,reason,size);
+}
+
 function indexSessionFile(dbManager: DatabaseManager, file: string, result: BulkIndexResult, alreadySniffed = false): void {
   if (!alreadySniffed && !isSessionFile(file)) {
     // Not a session JSONL (extension artifact in the shared sessions dir):
@@ -414,6 +445,12 @@ function indexSessionFile(dbManager: DatabaseManager, file: string, result: Bulk
     return;
   }
 
+  const size=fs.statSync(file).size;
+  if(size>MAX_SYNC_SESSION_BYTES){
+    deferSessionFile(dbManager,file,size,'large source needs streaming');
+    result.sessionsDeferred=(result.sessionsDeferred??0)+1;result.deferredBytes=(result.deferredBytes??0)+size;result.reachedLimit=true;
+    return;
+  }
   result.sessionsProcessed++;
 
   const session = parseSessionFile(file);
@@ -424,6 +461,7 @@ function indexSessionFile(dbManager: DatabaseManager, file: string, result: Bulk
 
   const indexResult = indexSession(dbManager, session);
   upsertSessionFileMetadata(dbManager, file, session.id);
+  dbManager.getDb().prepare('DELETE FROM history_index_pending WHERE path=?').run(file);
   if (indexResult.skipped) {
     result.sessionsSkipped++;
   } else {
@@ -534,11 +572,18 @@ export function indexChangedSessions(
 
   changed.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
+  let parsedBytes=0;
+  const maxBytes=options.maxBytesToParse??8*1024*1024;
+  const maxFileBytes=Math.min(MAX_SYNC_SESSION_BYTES,options.maxFileBytes??MAX_SYNC_SESSION_BYTES);
   for (const metadata of changed) {
-    if (result.sessionsProcessed >= maxFilesToIndex) {
+    if (result.sessionsProcessed >= maxFilesToIndex || metadata.size>maxFileBytes || parsedBytes+metadata.size>maxBytes) {
       result.reachedLimit = true;
-      break;
+      result.sessionsDeferred=(result.sessionsDeferred??0)+1;
+      result.deferredBytes=(result.deferredBytes??0)+metadata.size;
+      deferSessionFile(dbManager,metadata.path,metadata.size,metadata.size>maxFileBytes?'large source needs streaming':'startup budget');
+      continue;
     }
+    parsedBytes+=metadata.size;
     try {
       indexSessionFile(dbManager, metadata.path, result, true);
     } catch (err) {
