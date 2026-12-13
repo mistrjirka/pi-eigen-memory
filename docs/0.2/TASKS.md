@@ -140,6 +140,6 @@ _Done when: v0.2.0 is tagged and released with updated docs._
 
 ## Fork recall improvements, 2026-12-13
 
-- [~] Add source-aware indexed history listing, search, exact reads, and old-chat migration.
-- [~] Reconcile memory revisions, repair legacy policy guidance, and retain source-linked decisions.
-- [~] Evaluate frozen historical examples and verify old-schema, fork, compaction, and large-file compatibility.
+- [x] Add source-aware indexed history listing, search, exact reads, and old-chat migration (`8d85e7f`).
+- [x] Reconcile memory revisions, repair legacy policy guidance, and retain source-linked decisions (`8d85e7f`).
+- [x] Evaluate frozen historical examples and verify old-schema, fork, compaction, and large-file compatibility (`8d85e7f`).
