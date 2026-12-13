@@ -132,3 +132,7 @@ _Done when: v0.2.0 is tagged and released with updated docs._
 | 4: Tool-Call Nudge | MEDIUM | Low | 0 | 3 (types, config, background-review, test) |
 | 1: Skill Tool | CRITICAL | High | 8 (4 src + 4 test) | 3 (constants, index, memory-store) |
 | 5: Documentation | NORMAL | Low | 0 | 4 (README, constants, ROADMAP, package.json) |
+
+## Fork maintenance: shared memory tool guidance
+
+- [x] Supply memory write guidance once for active write tools, including custom prompts and single-tool sessions, without changing mutation schemas or policy (`0892268`).
