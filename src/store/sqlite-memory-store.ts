@@ -1,4 +1,5 @@
-import { decodeMemoryEntry, parseMemoryEvidence, type MemoryEvidence } from '../memory-evidence.js';
+import { decodeMemoryEntry, parseMemoryEvidence, memoryFingerprint, type MemoryEvidence } from '../memory-evidence.js';
+import { collectMemoryRevisions, memoryRevisionKey, type MemoryRevisionScope } from '../memory-status.js';
 import { createHash } from 'node:crypto';
 import { DatabaseManager } from './db.js';
 import {
@@ -58,6 +59,8 @@ export interface SqliteMemoryEntry {
   toolState: string | null;
   correctedTo: string | null;
   evidence?: MemoryEvidence;
+  /** Present only when historical retrieval explicitly includes obsolete entries. */
+  supersededBy?: number[];
   created: string;
   lastReferenced: string;
 }
@@ -823,13 +826,31 @@ export function removeExactSyncedMemories(
   };
 }
 
+/** Read explicit revision metadata, even if the replacement does not match the query. */
+function memoryRevisions(db: ReturnType<DatabaseManager['getDb']>, project: string | null | undefined, scope: MemoryRevisionScope = {}): Map<string, number[]> {
+  const where = ['evidence_json IS NOT NULL', `evidence_json LIKE '%"supersedes"%'`];
+  const params: unknown[] = [];
+  if (project === null) where.push('project IS NULL');
+  else if (project !== undefined) { where.push('project = ?'); params.push(project); }
+  const rows = db.prepare(`SELECT id, project, content, evidence_json FROM memories WHERE ${where.join(' AND ')}`).all(...params) as Array<{id: number; project: string | null; content: string; evidence_json: string}>;
+  return collectMemoryRevisions(rows.map(row => ({ id: row.id, project: row.project, content: row.content, evidence: parseMemoryEvidence(row.evidence_json) })), scope);
+}
+
+export function getMemorySupersededBy(dbManager: DatabaseManager, entry: SqliteMemoryEntry, scope: MemoryRevisionScope = {}): number[] {
+  return memoryRevisions(dbManager.getDb(), entry.project, scope).get(memoryRevisionKey(entry.project, memoryFingerprint(entry.content))) ?? [];
+}
+
 /**
- * Search memories using FTS5.
+ * Search historical memories using FTS5.
+ * branch, sessionId, and asOf select which explicit revision links apply.
+ * They do not filter candidate notes by branch, task, or observation date.
+ * Manual discovery retains those historical notes; automatic recall filters
+ * their applicability separately in rankEigenHints().
  */
 export function searchMemories(
   dbManager: DatabaseManager,
   query: string,
-  options: { project?: string | null; target?: string; category?: MemoryCategory; limit?: number } = {}
+  options: { project?: string | null; target?: string; category?: MemoryCategory; limit?: number; includeSuperseded?: boolean; branch?: string; sessionId?: string; asOf?: string } = {}
 ): SqliteMemoryEntry[] {
   if (query.trim().length === 0) {
     return [];
@@ -838,6 +859,19 @@ export function searchMemories(
   const db = dbManager.getDb();
   const { project, target, category } = options;
   const limit = Number.isSafeInteger(options.limit) ? Math.max(1, Math.min(20, options.limit!)) : 10;
+  const revisions = memoryRevisions(db, project, options);
+  const takeMatches = (rows: Iterable<Parameters<typeof mapRow>[0]>): SqliteMemoryEntry[] => {
+    const results: SqliteMemoryEntry[] = [];
+    for (const row of rows) {
+      const entry = mapRow(row);
+      const supersededBy = revisions.get(memoryRevisionKey(entry.project, memoryFingerprint(entry.content)));
+      if (supersededBy && !options.includeSuperseded) continue;
+      if (supersededBy) entry.supersededBy = supersededBy;
+      results.push(entry);
+      if (results.length >= limit) break;
+    }
+    return results;
+  };
 
   const conditions: string[] = [];
   const params: unknown[] = [];
@@ -880,11 +914,11 @@ export function searchMemories(
       JOIN memory_fts ON memory_fts.rowid = m.id
       ${whereClause}
       ORDER BY rank_score ASC, m.last_referenced DESC
-      LIMIT ?
     `;
 
     try {
-      const rows = db.prepare(sql).all(...params, limit) as Array<{
+      const statement = db.prepare(sql);
+      const rows = (statement.iterate?.(...params) ?? statement.all(...params)) as IterableIterator<{
         id: number;
         project: string | null;
         target: string;
@@ -898,7 +932,7 @@ export function searchMemories(
         rank_score: number;
       }>;
 
-      return rows.map(mapRow);
+      return takeMatches(rows);
     } catch (err) {
       if (isFts5QueryError(err)) {
         ftsParseError = true;
@@ -930,13 +964,13 @@ export function searchMemories(
       params.push(category);
     }
 
-    const rows = db.prepare(`
+    const statement = db.prepare(`
       SELECT ${MEMORY_SELECT_COLUMNS}
       FROM memories m
       WHERE ${conditions.join(' AND ')}
       ORDER BY m.last_referenced DESC
-      LIMIT ?
-    `).all(...params, limit) as Array<{
+    `);
+    const rows = (statement.iterate?.(...params) ?? statement.all(...params)) as IterableIterator<{
       id: number;
       project: string | null;
       target: string;
@@ -948,7 +982,7 @@ export function searchMemories(
       created: string;
       last_referenced: string;
     }>;
-    return rows.map(mapRow);
+    return takeMatches(rows);
   };
 
   // Every term a stop word or connector leaves FTS5 nothing to match.
@@ -972,22 +1006,19 @@ export function searchMemories(
         params.push(project);
       }
     }
-    if (target) {
-      conditions.push('m.target = ?');
-      params.push(target);
-    }
+    conditions.push(...buildSearchTargetConditions(params, target, 'm'));
     if (category) {
       conditions.push('m.category = ?');
       params.push(category);
     }
 
-    const rows = db.prepare(`
+    const statement = db.prepare(`
       SELECT ${MEMORY_SELECT_COLUMNS}
       FROM memories m
       WHERE ${conditions.join(' AND ')}
       ORDER BY m.last_referenced DESC
-      LIMIT ?
-    `).all(...params, limit) as Array<{
+    `);
+    const rows = (statement.iterate?.(...params) ?? statement.all(...params)) as IterableIterator<{
       id: number;
       project: string | null;
       target: string;
@@ -999,7 +1030,7 @@ export function searchMemories(
       created: string;
       last_referenced: string;
     }>;
-    return rows.map(mapRow);
+    return takeMatches(rows);
   };
 
   if (normalizedQuery.length === 0) {
@@ -1059,7 +1090,7 @@ export function searchMemories(
 export function searchEigenMemoriesBounded(
   dbManager: DatabaseManager,
   query: string,
-  options: { project: string; maxCandidates?: number; recentProjectCandidates?: number } ,
+  options: { project: string; maxCandidates?: number; recentProjectCandidates?: number; branch?: string; sessionId?: string } ,
 ): SqliteMemoryEntry[] {
   const { project } = options;
   if (!project.trim() || !query.trim()) return [];
@@ -1121,7 +1152,18 @@ export function searchEigenMemoriesBounded(
     // on an unrelated project outnumber the candidate budget.
     addRows(recent);
   }
-  return [...found.values()];
+  const revisions = memoryRevisions(db, project, options);
+  if (!revisions.size) return [...found.values()];
+  // Match explicit revision identities against the original text, not its recall excerpt.
+  // Only shortlisted long entries need this lookup; full bodies never enter the prompt.
+  const fullText = db.prepare('SELECT content FROM memories WHERE id = ?');
+  return [...found.values()].map(entry => {
+    const content = entry.content.length >= 1600
+      ? (fullText.get(entry.id) as { content: string } | undefined)?.content ?? entry.content
+      : entry.content;
+    const supersededBy = revisions.get(memoryRevisionKey(entry.project, memoryFingerprint(content)));
+    return supersededBy ? { ...entry, supersededBy } : entry;
+  });
 }
 
 /**

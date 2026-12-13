@@ -695,7 +695,11 @@ export class MemoryStore {
    */
   private validateWholeEntryReplacement(entries: string[], oldText: string, newContent: string): string | undefined {
     for (const entry of entries) {
-      const entryLines = this.stripMetadata(entry).split("\n").map((line) => line.trim()).filter(Boolean);
+      const original = this.stripMetadata(entry);
+      // Supplying the complete current entry explicitly identifies a full rewrite.
+      // Partial selectors still have to preserve unrelated sibling facts.
+      if (oldText.trim() === original.trim()) continue;
+      const entryLines = original.split("\n").map((line) => line.trim()).filter(Boolean);
       const units = entryLines.length === 1 ? splitSentences(entryLines[0]) : entryLines;
       if (units.length <= 1) continue;
       const unitName = entryLines.length === 1 ? "sentences" : "lines";

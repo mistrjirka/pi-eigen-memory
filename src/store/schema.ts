@@ -109,6 +109,54 @@ export const SCHEMA_SQL = `
     INSERT INTO memory_fts(rowid, content) VALUES (new.id, new.content);
   END;
 
+  -- Derived history metadata. Sidecars preserve every legacy row and FTS index.
+  CREATE TABLE IF NOT EXISTS history_sessions (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    source_type TEXT NOT NULL DEFAULT 'unknown',
+    source_path TEXT,
+    parent_session_id TEXT,
+    canonical_project TEXT,
+    title TEXT,
+    storage_host TEXT
+  );
+  CREATE TABLE IF NOT EXISTS history_project_aliases (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    alias TEXT NOT NULL,
+    PRIMARY KEY(session_id, alias)
+  );
+  CREATE INDEX IF NOT EXISTS idx_history_project_alias ON history_project_aliases(alias, session_id);
+  CREATE TABLE IF NOT EXISTS history_entries (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    entry_id TEXT NOT NULL,
+    parent_id TEXT,
+    parent_known INTEGER NOT NULL DEFAULT 0,
+    source_line INTEGER,
+    author TEXT NOT NULL DEFAULT 'unknown',
+    kind TEXT NOT NULL DEFAULT 'unknown',
+    role TEXT,
+    content_chars INTEGER,
+    PRIMARY KEY(session_id,entry_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_history_parent ON history_entries(session_id,parent_id);
+  CREATE INDEX IF NOT EXISTS idx_history_entry_source ON history_entries(entry_id,session_id);
+  CREATE TABLE IF NOT EXISTS history_source_progress (
+    path TEXT PRIMARY KEY,
+    size INTEGER NOT NULL,
+    mtime_ms INTEGER NOT NULL,
+    byte_offset INTEGER NOT NULL DEFAULT 0,
+    line_number INTEGER NOT NULL DEFAULT 0,
+    skip_line INTEGER NOT NULL DEFAULT 0,
+    complete INTEGER NOT NULL DEFAULT 0
+  );
+
+  CREATE TABLE IF NOT EXISTS history_index_pending (
+    path TEXT PRIMARY KEY,
+    reason TEXT NOT NULL,
+    indexed_bytes INTEGER NOT NULL DEFAULT 0,
+    total_bytes INTEGER NOT NULL,
+    skipped_records INTEGER NOT NULL DEFAULT 0
+  );
+
   -- Indexes for common queries
   CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id);
   CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);

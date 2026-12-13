@@ -136,3 +136,10 @@ _Done when: v0.2.0 is tagged and released with updated docs._
 ## Fork maintenance: shared memory tool guidance
 
 - [x] Supply memory write guidance once for active write tools, including custom prompts and single-tool sessions, without changing mutation schemas or policy (`0892268`).
+
+
+## Fork recall improvements, 2026-12-13
+
+- [~] Add source-aware indexed history listing, search, exact reads, and old-chat migration.
+- [~] Reconcile memory revisions, repair legacy policy guidance, and retain source-linked decisions.
+- [~] Evaluate frozen historical examples and verify old-schema, fork, compaction, and large-file compatibility.

@@ -823,7 +823,7 @@ describe('session-indexer', () => {
 
     it('preflight is false with a fresh timestamp even when indexed files are unreadable (stored-match short-circuits the sniff)', () => {
       const sessionsDir = path.join(tmpDir, 'sessions');
-      // Several indexed sessions, then corrupted IN PLACE with the DB stamps
+      // Several indexed sessions, then corrupted IN PLACE with both content and derived metadata stamps
       // re-pointed at the corrupted file's exact stat values: stored-match
       // hits, so the preflight must skip each file WITHOUT opening or parsing
       // it. If the sniff ran, the garbage first line would fail open (no
@@ -841,7 +841,7 @@ describe('session-indexer', () => {
         if (!fs.existsSync(filePath)) continue;
         fs.writeFileSync(filePath, 'x'.repeat(fs.statSync(filePath).size));
         const after = fs.statSync(filePath);
-        db.prepare('UPDATE session_files SET size = ?, mtime_ms = ? WHERE path = ?').run(after.size, Math.trunc(after.mtimeMs), filePath);
+        upsertSessionFileMetadata(dbManager, filePath, dir.replace('project-', 's'), {path:filePath,size:after.size,mtimeMs:Math.trunc(after.mtimeMs)});
       }
       touchBackfillTimestamp(dbManager, new Date('2026-05-03T00:30:00Z'));
 

@@ -4,6 +4,7 @@ import { Type } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { DatabaseManager } from '../store/db.js';
 import { searchSessions, getIndexedMessageCount } from '../store/session-search.js';
+import { centeredHistorySnippet } from '../store/session-history.js';
 import { searchSessionAnchors } from '../store/session-anchor-search.js';
 import type { SessionAnchorRange, SessionAnchorSearchResult } from '../store/session-anchor-search.js';
 import type { SessionSearchConfig } from '../types.js';
@@ -32,10 +33,11 @@ const DEFAULT_LEGACY_SNIPPET_CHARS = 1_200;
 const MAX_LEGACY_SNIPPET_CHARS = 4_000;
 const MAX_LEGACY_OUTPUT_CHARS = 50 * 1024;
 
-function truncateLegacySnippet(text: string, maxChars: number): { text: string; truncated: boolean } {
+function truncateLegacySnippet(text: string, maxChars: number, query: string): { text: string; truncated: boolean } {
   if (text.length <= maxChars) return { text, truncated: false };
+  const excerpt = centeredHistorySnippet(text, query, maxChars);
   return {
-    text: `${text.slice(0, maxChars)}\n... (truncated, ${text.length} chars total — refine the query or increase snippetChars)`,
+    text: `${excerpt.offset ? "... " : ""}${excerpt.text}\n... (truncated, ${text.length} chars total — refine the query or increase snippetChars)`,
     truncated: true,
   };
 }
@@ -154,7 +156,7 @@ Examples:
 - "Find the PR where we fixed the test hang"
 - "What approach did we take for the database migration?"
 
-Returns bounded conversation snippets with session dates and project context. Large messages are truncated with their original character count.`,
+Returns bounded conversation snippets with session dates and project context. Large messages use match-centered excerpts with original character counts and stable session/message IDs. Known worker messages are excluded by default. Use session_history(action="list") to browse your earlier messages without keywords, or action="read" with session_id and entry_id for the exact text and neighboring context.`,
     promptSnippet: 'Search past conversations for relevant context',
     promptGuidelines: [
       'Use session_search when the user asks about previous discussions or past work.',
@@ -164,7 +166,11 @@ Returns bounded conversation snippets with session dates and project context. La
     parameters: Type.Object({
       query: Type.String({ description: 'Search query. Use natural language or specific terms.' }),
       project: Type.Optional(Type.String({ description: 'Filter by project name (optional).' })),
-      role: Type.Optional(StringEnum(['user', 'assistant'] as const, { description: 'Filter by message role (optional).' })),
+      role: Type.Optional(StringEnum(['user', 'assistant'] as const, { description: 'Filter by message role (optional). Old user-role messages may have unknown authors.' })),
+      from: Type.Optional(Type.String({ description: 'Inclusive ISO start date/time.' })),
+      to: Type.Optional(Type.String({ description: 'Inclusive ISO end date/time.' })),
+      session_id: Type.Optional(Type.String({ description: 'Restrict to one session ID.' })),
+      include_workers: Type.Optional(Type.Boolean({ description: 'Include known worker/agent messages. Default false.' })),
       limit: Type.Optional(Type.Number({
         description: 'Maximum results to return (default: 10, min: 1, max: 20).',
         minimum: 1,
@@ -176,7 +182,7 @@ Returns bounded conversation snippets with session dates and project context. La
         maximum: MAX_LEGACY_SNIPPET_CHARS,
       })),
     }),
-    execute: async (_id: string, args: { query: string; project?: string; role?: string; limit?: number; snippetChars?: number }) => {
+    execute: async (_id: string, args: { query: string; project?: string; role?: string; limit?: number; snippetChars?: number; from?: string; to?: string; session_id?: string; include_workers?: boolean }) => {
       const query = args.query;
       const project = args.project;
       const role = args.role;
@@ -198,7 +204,7 @@ Returns bounded conversation snippets with session dates and project context. La
         return { content: [{ type: 'text' as const, text: result.message! }], details: result };
       }
 
-      const results = searchSessions(dbManager, query, { project, role, limit });
+      const results = searchSessions(dbManager, query, { project, role, limit, since: args.from, until: args.to, sessionId: args.session_id, includeWorkers: args.include_workers });
 
       if (results.length === 0) {
         const output = capLegacyOutput('No results found. Try a different search term or broader query.');
@@ -222,11 +228,12 @@ Returns bounded conversation snippets with session dates and project context. La
           day: 'numeric',
         });
 
-        const snippet = truncateLegacySnippet(r.snippet, snippetChars);
+        const snippet = truncateLegacySnippet(r.snippet, snippetChars, query);
         if (snippet.truncated) truncatedCount += 1;
         blocks.push([
           '---',
           `📅 ${date} | 📁 ${r.project} | ${r.role === 'user' ? '👤 User' : '🤖 Assistant'}`,
+          `session_id=${r.sessionId} entry_id=${r.messageId} author=${r.author} source=${r.sourceType}`,
           snippet.text,
         ].join('\n'));
       }
