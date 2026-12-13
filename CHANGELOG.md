@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-13
+
+### Changed
+- Share unchanged memory write guidance once in the system prompt instead of repeating it in `memory_add`, `memory_replace`, and `memory_remove`. With all three actions enabled, measured prompt and description text decreases by about 3.1 kB. Action names, schemas, evidence rules, and stored data are unchanged.
+
+### Fixed
+- Preserve shared guidance with normal, custom, and previously forced system prompts, including sessions with only one memory action enabled. Repeated requests keep a stable prompt without accumulating copies.
+
+### Validation
+- 1,255 tests passed, with one Windows-only test skipped on Linux. Type checking passed against the installed and minimum supported Pi SDKs. Packaged native-provider checks covered normal, custom, and forced prompts.
+
 ## [0.12.0] - 2026-11-25
 
 ### Fixed
