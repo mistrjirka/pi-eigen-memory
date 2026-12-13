@@ -35,6 +35,7 @@ function register() {
   registerExtension({
     on(event: string, handler: any) { (handlers[event] ??= []).push(handler); },
     registerTool(tool: any) { tools[tool.name] = tool; },
+    getActiveTools() { return Object.keys(tools); },
     registerCommand(name: string, options: any) { commands[name] = options; },
   } as any);
 }

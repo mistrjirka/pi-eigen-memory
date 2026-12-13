@@ -11,6 +11,7 @@ interface MockPi {
   on(event: string, handler: (event: any, ctx: any) => unknown): void;
   registerTool(def: { name: string; execute: (...args: any[]) => Promise<any> }): void;
   registerCommand(): void;
+  getActiveTools(): string[];
 }
 
 describe("session project memory rebinding", () => {
@@ -60,6 +61,7 @@ describe("session project memory rebinding", () => {
           this.tools[def.name] = def;
         },
         registerCommand() {},
+        getActiveTools() { return Object.keys(this.tools); },
       };
       registerExtension(mockPi as any);
 

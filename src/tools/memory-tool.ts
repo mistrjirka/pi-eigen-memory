@@ -20,7 +20,7 @@ import {
   syncMemoryEntry,
   isFts5QueryError,
 } from "../store/sqlite-memory-store.js";
-import { MEMORY_TOOL_DESCRIPTION, MEMORY_WRITE_TOOL_NAMES } from "../constants.js";
+import { MEMORY_WRITE_TOOL_NAMES } from "../constants.js";
 import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.js";
 import type { MemoryCategory, MemoryResult } from "../types.js";
 import { normalizeMemoryLookupText } from "../store/memory-lookup.js";
@@ -410,10 +410,6 @@ export function registerMemoryTool(
     };
   };
 
-  const commonDescription = `${MEMORY_TOOL_DESCRIPTION}
-
-This action-specific tool accepts only the parameters listed in its schema.`;
-
   const registerActionTool = (
     action: MemoryAction,
     name: string,
@@ -455,9 +451,7 @@ This action-specific tool accepts only the parameters listed in its schema.`;
     "add",
     MEMORY_WRITE_TOOL_NAMES[0],
     "Memory Add",
-    `${commonDescription}
-
-Add one durable entry. The target and content fields are required.`,
+    "Add one durable entry. The target and content fields are required.",
     Type.Object({
       target,
       content: Type.String({ description: "Verified durable observation. Preserve the original scope of decisions and permissions." }),
@@ -471,9 +465,7 @@ Add one durable entry. The target and content fields are required.`,
     "replace",
     MEMORY_WRITE_TOOL_NAMES[1],
     "Memory Replace",
-    `${commonDescription}
-
-Replace one existing entry. The target, old_text, and content fields are required.`,
+    "Replace one existing entry. The target, old_text, and content fields are required.",
     Type.Object({
       target,
       old_text: Type.String({ description: "Substring identifying the entry to replace." }),
@@ -486,9 +478,7 @@ Replace one existing entry. The target, old_text, and content fields are require
     "remove",
     MEMORY_WRITE_TOOL_NAMES[2],
     "Memory Remove",
-    `${commonDescription}
-
-Remove one existing entry. The target and old_text fields are required.`,
+    "Remove one existing entry. The target and old_text fields are required.",
     Type.Object({
       target,
       old_text: Type.String({ description: "Substring identifying the entry to remove." }),

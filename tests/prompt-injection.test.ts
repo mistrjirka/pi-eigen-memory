@@ -18,6 +18,14 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, beforeEach, describe, it } from "node:test";
+import { MEMORY_TOOL_DESCRIPTION, MEMORY_WRITE_TOOL_NAMES } from "../src/constants.js";
+
+// Exercise the installed SDK renderer, including its custom-prompt path that
+// deliberately skips tool promptGuidelines.
+const { buildSystemPrompt } = await import(new URL(
+  "./core/system-prompt.js",
+  import.meta.resolve("@earendil-works/pi-coding-agent"),
+).href);
 
 // Bind the entry point to a disposable agent root, never the user's memory.
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-prompt-injection-"));
@@ -62,6 +70,8 @@ function legacyOptions(overrides: Record<string, unknown> = {}) {
 
 let handlers: Record<string, Array<(event: any, ctx: any) => any>>;
 let ctx: any;
+let tools: Record<string, any>;
+let activeTools: string[];
 
 async function configure(overrides: Record<string, unknown> = {}) {
   await fs.writeFile(path.join(root, "hermes-memory-config.json"), JSON.stringify({
@@ -79,7 +89,8 @@ async function configure(overrides: Record<string, unknown> = {}) {
 function register() {
   registerExtension({
     on(event: string, handler: any) { (handlers[event] ??= []).push(handler); },
-    registerTool() {},
+    registerTool(tool: any) { tools[tool.name] = tool; },
+    getActiveTools() { return activeTools; },
     registerCommand() {},
   } as any);
 }
@@ -92,6 +103,8 @@ async function emit(event: string, data: any = {}) {
 
 async function registerWith(overrides: Record<string, unknown> = {}) {
   handlers = {};
+  tools = {};
+  activeTools = ["read"];
   await configure(overrides);
   register();
   await emit("session_start");
@@ -119,6 +132,68 @@ after(async () => {
 });
 
 describe("before_agent_start prompt injection", () => {
+  for (const customPrompt of [undefined, "User-owned system instructions."]) {
+    for (const selectedMemoryTools of [
+      [...MEMORY_WRITE_TOOL_NAMES],
+      ...MEMORY_WRITE_TOOL_NAMES.map((name) => [name]),
+    ]) {
+      it(`includes shared write guidance once for ${customPrompt ? "custom" : "normal"} prompts with ${selectedMemoryTools.join(", ")}`, async () => {
+        await registerWith({ memoryPolicyStyle: "none" });
+        activeTools = selectedMemoryTools;
+        const selected = activeTools.map((name) => tools[name]);
+        const options = structuredOptions({
+          customPrompt,
+          selectedTools: activeTools,
+          toolSnippets: Object.fromEntries(selected.map((tool) => [tool.name, tool.promptSnippet])),
+          toolGuidelines: Object.fromEntries(selected.map((tool) => [tool.name, tool.promptGuidelines])),
+          promptGuidelines: selected.flatMap((tool) => tool.promptGuidelines),
+        });
+        const event = { systemPrompt: buildSystemPrompt(options), systemPromptOptions: options };
+        const result = await emit("before_agent_start", event);
+        const prompt = result?.systemPrompt ?? buildSystemPrompt(options);
+
+        assert.ok(prompt.includes(MEMORY_TOOL_DESCRIPTION), "shared policy must survive the custom-prompt renderer and single-tool activation");
+        const providerText = [prompt, ...selected.map((tool) => tool.description)].join("\n");
+        assert.equal(providerText.split(MEMORY_TOOL_DESCRIPTION).length - 1, 1, "the provider receives one copy, not one per write tool");
+        for (const tool of selected) {
+          assert.ok(!tool.description.includes(MEMORY_TOOL_DESCRIPTION));
+          assert.match(tool.description, /(?:Add|Replace|Remove) one/);
+        }
+        if (customPrompt) assert.ok(prompt.startsWith(customPrompt));
+      });
+    }
+  }
+
+  it("preserves shared guidance after an earlier handler forces an opaque prompt", async () => {
+    await registerWith({ memoryPolicyStyle: "none" });
+    activeTools = ["memory_remove"];
+    const options = structuredOptions({ forceSystemPrompt: "Earlier handler's opaque prompt." });
+    const result = await emit("before_agent_start", {
+      systemPrompt: options.forceSystemPrompt,
+      systemPromptOptions: options,
+    });
+    assert.equal(result, undefined);
+    assert.ok(options.forceSystemPrompt.startsWith("Earlier handler's opaque prompt."));
+    assert.equal(options.forceSystemPrompt.split(MEMORY_TOOL_DESCRIPTION).length - 1, 1);
+    assert.equal(options.appendSystemPrompt, "", "the SDK ignores this field after an opaque prompt is forced");
+  });
+
+  it("keeps shared guidance stable across requests and omits it when every write tool is inactive", async () => {
+    await registerWith({ memoryPolicyStyle: "none" });
+    activeTools = [...MEMORY_WRITE_TOOL_NAMES];
+    const renderRequest = async () => {
+      const options = structuredOptions({ selectedTools: [...activeTools] });
+      const event = { systemPrompt: buildSystemPrompt(options), systemPromptOptions: options };
+      const result = await emit("before_agent_start", event);
+      return result?.systemPrompt ?? buildSystemPrompt(options);
+    };
+    const first = await renderRequest();
+    assert.ok(first.includes(MEMORY_TOOL_DESCRIPTION));
+    assert.equal(await renderRequest(), first, "fresh per-request options must not accumulate shared policy");
+    activeTools = ["read"];
+    assert.ok(!(await renderRequest()).includes(MEMORY_TOOL_DESCRIPTION));
+  });
+
   it("appends through structured prompt options instead of forcing the prompt", async () => {
     await registerWith();
     const event = { systemPrompt: "base prompt", systemPromptOptions: structuredOptions() };

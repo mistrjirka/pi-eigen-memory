@@ -54,7 +54,7 @@ import { registerPreviewContextCommand } from "./handlers/preview-context.js";
 import { registerStandingPinCommand } from "./handlers/standing-pin.js";
 import { isMemoryChildProcess } from "./handlers/pi-child-process.js";
 import { StandingInstructions } from "./store/standing-instructions.js";
-import { STANDING_FILE } from "./constants.js";
+import { MEMORY_TOOL_DESCRIPTION, MEMORY_WRITE_TOOL_NAMES, STANDING_FILE } from "./constants.js";
 import { loadConfig } from "./config.js";
 import { shouldWarnAutoConsolidationFailure } from "./auto-consolidation-warning.js";
 import { detectProject, detectProjectSkills } from "./project.js";
@@ -312,7 +312,17 @@ export default function (pi: ExtensionAPI) {
 
   // ── 2. Inject memory policy by default; legacy mode keeps full frozen memory blocks ──
   pi.on("before_agent_start", async (event, _ctx) => {
-    const promptContext = await buildPromptContext(config, store, projectStoreRef(), projectNameRef(), standingStore, isMemoryChildProcess());
+    // Share write guidance through the existing context hook. Tool guidelines
+    // disappear under custom system prompts; this path preserves the policy
+    // for those prompts and for sessions with only one write action enabled.
+    const activeTools = pi.getActiveTools();
+    const writeGuidance = MEMORY_WRITE_TOOL_NAMES.some((name) => activeTools.includes(name))
+      ? `${MEMORY_TOOL_DESCRIPTION}
+
+This action-specific tool accepts only the parameters listed in its schema.`
+      : "";
+    const memoryContext = await buildPromptContext(config, store, projectStoreRef(), projectNameRef(), standingStore, isMemoryChildProcess());
+    const promptContext = [writeGuidance, memoryContext].filter(Boolean).join("\n\n");
     if (!promptContext) return;
 
     // pi 0.86+ hands handlers a normalized clone of these options and re-renders
@@ -329,9 +339,17 @@ export default function (pi: ExtensionAPI) {
     // 0.86+ runner normalizes `sections` onto the clone it passes.
     const promptOptions = event.systemPromptOptions;
     if (promptOptions && "sections" in promptOptions) {
-      promptOptions.appendSystemPrompt = [promptOptions.appendSystemPrompt, promptContext]
-        .filter(Boolean)
-        .join("\n\n");
+      // A prior handler may already have forced an opaque prompt. The SDK
+      // ignores appendSystemPrompt in that case, so preserve that format too.
+      if ("forceSystemPrompt" in promptOptions && typeof promptOptions.forceSystemPrompt === "string") {
+        promptOptions.forceSystemPrompt = [promptOptions.forceSystemPrompt, promptContext]
+          .filter(Boolean)
+          .join("\n\n");
+      } else {
+        promptOptions.appendSystemPrompt = [promptOptions.appendSystemPrompt, promptContext]
+          .filter(Boolean)
+          .join("\n\n");
+      }
       return;
     }
 
