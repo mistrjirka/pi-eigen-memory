@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-13
+
 ### Added
 - `session_history` lists past user messages without keywords, searches original passages, and reads exact indexed text with source IDs, nearby context, and pagination.
 - Additive history metadata supports old indexes, known worker filtering, project/worktree aliases, source ancestry, honest unknown authorship, and visible index coverage. See [history recall and compatibility](docs/history-recall.md).
